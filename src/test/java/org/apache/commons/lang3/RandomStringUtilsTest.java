@@ -17,7 +17,9 @@
 package org.apache.commons.lang3;
 
 import java.lang.reflect.Constructor;
+import java.lang.reflect.Field;
 import java.lang.reflect.Modifier;
+import java.security.SecureRandom;
 import java.util.Random;
 
 /**
@@ -26,6 +28,10 @@ import java.util.Random;
  * @version $Id$
  */
 public class RandomStringUtilsTest extends junit.framework.TestCase {
+
+    /** Maximum safe value for count to avoid overflow: (21x + 3) / 5 + 10 &lt; 0x0FFF_FFFF */
+    private static final int MAX_SAFE_COUNT = 63913201;
+
     /**
      * Construct a new instance of RandomStringUtilsTest with the specified name
      */
@@ -318,6 +324,126 @@ public class RandomStringUtilsTest extends junit.framework.TestCase {
         assertEquals(orig.length(), copy.length());
         // just to be complete
         assertEquals(orig, copy);
+    }
+
+    /**
+     * Test that the internal default source of randomness, used by every
+     * method that does not take a {@link Random}, is a cryptographically
+     * strong {@link SecureRandom} and not a predictable {@link Random}.
+     */
+    public void testDefaultRandomIsSecureRandom() throws Exception {
+        Field field = RandomStringUtils.class.getDeclaredField("RANDOM");
+        assertTrue("RANDOM must be static", Modifier.isStatic(field.getModifiers()));
+        field.setAccessible(true);
+        Object random = field.get(null);
+        assertNotNull(random);
+        assertTrue("default source of randomness must be a SecureRandom but was " + random.getClass().getName(),
+                random instanceof SecureRandom);
+    }
+
+    /**
+     * Test {@code RandomStringUtils.random} works appropriately when chars specified.
+     */
+    public void testRandomWithChars() {
+        final char[] digitChars = {'0', '1', '2', '3', '4', '5', '6', '7', '8', '9'};
+
+        String r1, r2, r3;
+
+        r1 = RandomStringUtils.random(50, 0, digitChars.length, true, true, digitChars);
+        assertEquals("randomNumeric(50)", 50, r1.length());
+        for (int i = 0; i < r1.length(); i++) {
+            assertTrue("r1 contains numeric",
+                    Character.isDigit(r1.charAt(i)) && !Character.isLetter(r1.charAt(i)));
+        }
+        r2 = RandomStringUtils.randomNumeric(50);
+        assertFalse(r1.equals(r2));
+
+        r3 = RandomStringUtils.random(50, 0, digitChars.length, true, true, digitChars);
+        assertFalse(r1.equals(r3));
+        assertFalse(r2.equals(r3));
+    }
+
+    /**
+     * Test {@code RandomStringUtils.random} works appropriately when letters=true
+     * and the range does not only include ASCII letters.
+     * Fails with probability less than 2^-40 (in practice this never happens).
+     */
+    public void testNonASCIILetters() {
+        // Check that the following create a string with 10 characters 0x4e00 (a non-ASCII letter)
+        String r1 = RandomStringUtils.random(10, 0x4e00, 0x4e01, true, false);
+        assertEquals("wrong length", 10, r1.length());
+        for (int i = 0; i < r1.length(); i++) {
+            assertEquals("characters not all equal to 0x4e00", 0x4e00, r1.charAt(i));
+        }
+
+        // Same with both letters=true and numbers=true
+        r1 = RandomStringUtils.random(10, 0x4e00, 0x4e01, true, true);
+        assertEquals("wrong length", 10, r1.length());
+        for (int i = 0; i < r1.length(); i++) {
+            assertEquals("characters not all equal to 0x4e00", 0x4e00, r1.charAt(i));
+        }
+
+        // Check that at least one letter is not ASCII
+        boolean found = false;
+        r1 = RandomStringUtils.random(40, 'F', 0x3000, true, false);
+        assertEquals("wrong length", 40, r1.length());
+        for (int i = 0; i < r1.length(); i++) {
+            assertTrue("characters not all letters", Character.isLetter(r1.charAt(i)));
+            if (r1.charAt(i) > 0x7f) {
+                found = true;
+            }
+        }
+        assertTrue("no non-ASCII letter generated", found);
+    }
+
+    /**
+     * Test {@code RandomStringUtils.random} works appropriately when numbers=true
+     * and the range does not only include ASCII numbers/digits.
+     * Fails with probability less than 2^-40 (in practice this never happens).
+     */
+    public void testNonASCIINumbers() {
+        // Check that the following create a string with 10 characters 0x0660 (a non-ASCII digit)
+        String r1 = RandomStringUtils.random(10, 0x0660, 0x0661, false, true);
+        assertEquals("wrong length", 10, r1.length());
+        for (int i = 0; i < r1.length(); i++) {
+            assertEquals("characters not all equal to 0x0660", 0x0660, r1.charAt(i));
+        }
+
+        // Same with both letters=true and numbers=true
+        r1 = RandomStringUtils.random(10, 0x0660, 0x0661, true, true);
+        assertEquals("wrong length", 10, r1.length());
+        for (int i = 0; i < r1.length(); i++) {
+            assertEquals("characters not all equal to 0x0660", 0x0660, r1.charAt(i));
+        }
+
+        // Check that at least one letter is not ASCII
+        boolean found = false;
+        r1 = RandomStringUtils.random(40, 'F', 0x3000, false, true);
+        assertEquals("wrong length", 40, r1.length());
+        for (int i = 0; i < r1.length(); i++) {
+            assertTrue("characters not all numbers", Character.isDigit(r1.charAt(i)));
+            if (r1.charAt(i) > 0x7f) {
+                found = true;
+            }
+        }
+        assertTrue("no non-ASCII number generated", found);
+    }
+
+    /**
+     * Test that huge strings can be generated.
+     * Only runs when the system property {@code test.large.heap} is {@code true}
+     * (for example {@code -Dtest.large.heap=true -DargLine=-Xmx1024m}).
+     */
+    public void testHugeStrings() {
+        if (!Boolean.getBoolean("test.large.heap")) {
+            return;
+        }
+        int[] expectedLengths = {MAX_SAFE_COUNT, MAX_SAFE_COUNT + 1};
+        for (int i = 0; i < expectedLengths.length; i++) {
+            final int expectedLength = expectedLengths[i];
+            final String hugeString = RandomStringUtils.random(expectedLength);
+            assertEquals("hugeString.length() == expectedLength", expectedLength, hugeString.length());
+        }
     }
 }
 
