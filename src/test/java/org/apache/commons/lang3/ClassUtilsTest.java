@@ -917,6 +917,37 @@ public class ClassUtilsTest extends TestCase {
         assertGetClassThrowsClassNotFound( "hello..world" );
     }
 
+    public void testGetClassLongNameDoesNotOverflowStack() throws Exception {
+        // Each '.' used to cost one recursive getClass() call; run on a small stack so
+        // a recursive implementation fails with StackOverflowError instead of ClassNotFoundException.
+        GetClassRunner runner = new GetClassRunner(StringUtils.repeat("a.", 5000) + "b");
+        Thread thread = new Thread(null, runner, "ClassUtilsTest-getClass", 256 * 1024);
+        thread.start();
+        thread.join();
+        assertNull("Unexpected error: " + runner.error, runner.error);
+        assertTrue("ClassNotFoundException expected", runner.classNotFound);
+    }
+
+    private static class GetClassRunner implements Runnable {
+        private final String className;
+        volatile Throwable error;
+        volatile boolean classNotFound;
+
+        GetClassRunner(String className) {
+            this.className = className;
+        }
+
+        public void run() {
+            try {
+                ClassUtils.getClass(className);
+            } catch (ClassNotFoundException e) {
+                classNotFound = true;
+            } catch (Throwable t) {
+                error = t;
+            }
+        }
+    }
+
     public void testWithInterleavingWhitespace() throws ClassNotFoundException {
         assertEquals( int[].class, ClassUtils.getClass( " int [ ] " ) );
         assertEquals( long[].class, ClassUtils.getClass( "\rlong\t[\n]\r" ) );

@@ -814,31 +814,26 @@ public class ClassUtils {
      */
     public static Class<?> getClass(
             ClassLoader classLoader, String className, boolean initialize) throws ClassNotFoundException {
-        try {
-            Class<?> clazz;
-            if (abbreviationMap.containsKey(className)) {
-                String clsName = "[" + abbreviationMap.get(className);
-                clazz = Class.forName(clsName, initialize, classLoader).getComponentType();
-            } else {
-                clazz = Class.forName(toCanonicalName(className), initialize, classLoader);
-            }
-            return clazz;
-        } catch (ClassNotFoundException ex) {
-            // allow path separators (.) as inner class name separators
-            int lastDotIndex = className.lastIndexOf(PACKAGE_SEPARATOR_CHAR);
-
-            if (lastDotIndex != -1) {
-                try {
-                    return getClass(classLoader, className.substring(0, lastDotIndex) +
-                            INNER_CLASS_SEPARATOR_CHAR + className.substring(lastDotIndex + 1),
-                            initialize);
-                } catch (ClassNotFoundException ex2) { // NOPMD
-                    // ignore exception
+        // This method was re-written to avoid recursion and stack overflows found by fuzz testing.
+        String next = className;
+        int lastDotIndex = -1;
+        do {
+            try {
+                if (abbreviationMap.containsKey(next)) {
+                    String clsName = "[" + abbreviationMap.get(next);
+                    return Class.forName(clsName, initialize, classLoader).getComponentType();
+                } else {
+                    return Class.forName(toCanonicalName(next), initialize, classLoader);
+                }
+            } catch (ClassNotFoundException ex) {
+                // allow path separators (.) as inner class name separators
+                lastDotIndex = next.lastIndexOf(PACKAGE_SEPARATOR_CHAR);
+                if (lastDotIndex != -1) {
+                    next = next.substring(0, lastDotIndex) + INNER_CLASS_SEPARATOR_CHAR + next.substring(lastDotIndex + 1);
                 }
             }
-
-            throw ex;
-        }
+        } while (lastDotIndex != -1);
+        throw new ClassNotFoundException(next);
     }
 
     /**
@@ -952,11 +947,12 @@ public class ClassUtils {
      */
     private static String toCanonicalName(String className) {
         className = StringUtils.deleteWhitespace(className);
+        String arrayMarker = "[]";
         if (className == null) {
             throw new NullPointerException("className must not be null.");
-        } else if (className.endsWith("[]")) {
+        } else if (className.endsWith(arrayMarker)) {
             StringBuilder classNameBuffer = new StringBuilder();
-            while (className.endsWith("[]")) {
+            while (className.endsWith(arrayMarker)) {
                 className = className.substring(0, className.length() - 2);
                 classNameBuffer.append("[");
             }
