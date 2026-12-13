@@ -1,0 +1,142 @@
+name: seal-build
+
+# Authored by the sealed-libraries builder: upstream commons-lang3 3.1 has no
+# GitHub Actions CI. This replays the release build (Maven, native JDK 1.5.0_22
+# as in the published MANIFEST Build-Jdk) and runs the full surefire suite.
+on:
+  workflow_dispatch:
+    inputs:
+      test-filter:
+        description: "Optional surefire -Dtest selector; empty runs the full suite"
+        required: false
+        default: ""
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    env:
+      SEAL_TOOLS: ${{ github.workspace }}/../seal-tools
+      MAVEN_OPTS: "-Xmx1g -XX:MaxPermSize=256m -Duser.name=hen"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Cache JDK 1.5 and Maven 3.0.5
+        id: tools-cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ github.workspace }}/../seal-tools
+          key: seal-tools-sun-java5-1.5.0-22-maven-3.0.5-v1
+
+      - name: Cache Maven repository
+        uses: actions/cache@v4
+        with:
+          path: ~/.m2/repository
+          key: m2-commons-lang3-3.1-${{ hashFiles('pom.xml') }}
+          restore-keys: m2-commons-lang3-3.1-
+
+      - name: Install Sun JDK 1.5.0_22 and Maven 3.0.5
+        if: steps.tools-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          mkdir -p "$SEAL_TOOLS/dl" "$SEAL_TOOLS/x"
+          cd "$SEAL_TOOLS/dl"
+          base=http://archive.debian.org/debian/pool/non-free/s/sun-java5
+          for f in sun-java5-jdk_1.5.0-22-0lenny1_amd64.deb sun-java5-bin_1.5.0-22-0lenny1_amd64.deb sun-java5-jre_1.5.0-22-0lenny1_all.deb; do
+            curl -sSfLO "$base/$f"
+            dpkg-deb -x "$f" "$SEAL_TOOLS/x"
+          done
+          J="$SEAL_TOOLS/x/usr/lib/jvm/java-1.5.0-sun-1.5.0.22"
+          # The debs symlink config files to /etc/java-1.5.0-sun; resolve them inside the extracted tree.
+          find "$J" -xtype l | while read -r l; do
+            t=$(readlink "$l")
+            rm "$l"
+            if [ -e "$SEAL_TOOLS/x$t" ]; then cp -L "$SEAL_TOOLS/x$t" "$l"; fi
+          done
+          curl -sSfL https://archive.apache.org/dist/maven/maven-3/3.0.5/binaries/apache-maven-3.0.5-bin.tar.gz | tar xz -C "$SEAL_TOOLS"
+          rm -rf "$SEAL_TOOLS/dl"
+
+      - name: Configure toolchain
+        run: |
+          set -euo pipefail
+          J="$SEAL_TOOLS/x/usr/lib/jvm/java-1.5.0-sun-1.5.0.22"
+          echo "JAVA_HOME=$J" >> "$GITHUB_ENV"
+          echo "$J/bin" >> "$GITHUB_PATH"
+          echo "$SEAL_TOOLS/apache-maven-3.0.5/bin" >> "$GITHUB_PATH"
+          # JDK 1.5 cannot negotiate TLSv1.2 with Maven Central, so resolve over plain HTTP.
+          cat > "$SEAL_TOOLS/settings.xml" <<'EOF'
+          <settings>
+            <mirrors>
+              <mirror>
+                <id>central-http</id>
+                <mirrorOf>*</mirrorOf>
+                <url>http://insecure.repo1.maven.org/maven2</url>
+              </mirror>
+            </mirrors>
+          </settings>
+          EOF
+
+      - name: Build and test
+        env:
+          TEST_FILTER: ${{ inputs.test-filter }}
+        run: |
+          set -euo pipefail
+          java -version
+          ARGS="-B -V -e -s $SEAL_TOOLS/settings.xml -Dmaven.javadoc.skip=true -Dmaven.source.skip=true -Dgpg.skip=true -Drat.skip=true"
+          if [ -n "$TEST_FILTER" ]; then
+            mvn $ARGS -Dtest="$TEST_FILTER" -DfailIfNoTests=false clean package
+          else
+            mvn $ARGS clean package
+          fi
+
+      - name: Test summary
+        if: always()
+        run: |
+          python3 - <<'EOF'
+          import glob, xml.etree.ElementTree as ET
+          total = fail = err = skip = 0
+          skipped = []
+          for f in sorted(glob.glob("target/surefire-reports/TEST-*.xml")):
+              r = ET.parse(f).getroot()
+              total += int(r.get("tests", 0)); fail += int(r.get("failures", 0))
+              err += int(r.get("errors", 0)); skip += int(r.get("skipped", 0))
+              for tc in r.iter("testcase"):
+                  if tc.find("skipped") is not None:
+                      skipped.append(tc.get("classname") + "." + tc.get("name"))
+          import re
+          unexplained = 0
+          # Derive each skip's reason from the test source itself: the @Ignore annotation
+          # directly above the test method, plus the JIRA issue the test class cites.
+          for s in skipped:
+              cls, meth = s.rsplit(".", 1)
+              path = "src/test/java/" + cls.replace(".", "/") + ".java"
+              lines = open(path).read().splitlines()
+              issues = sorted(set(re.findall(r"LANG-\d+", "\n".join(lines))))
+              notes = [l.strip(" */") for l in lines if re.search(r"do not pass|@see .*LANG-", l)]
+              if notes:
+                  issues.append("javadoc: " + " / ".join(notes))
+              where = None
+              for i, line in enumerate(lines):
+                  if re.search(r"\bvoid\s+%s\s*\(" % re.escape(meth), line):
+                      for j in range(i - 1, max(i - 6, -1), -1):
+                          if lines[j].strip().startswith("@Ignore"):
+                              where = "%s:%d '%s'" % (path, j + 1, lines[j].strip())
+                      break
+              if where:
+                  print("SKIPPED: %s -- reason: upstream %s on the method; class cites %s" % (s, where, ",".join(issues) or "no issue"))
+              else:
+                  unexplained += 1
+                  print("SKIPPED: %s -- reason: NOT FOUND (no @Ignore above method)" % s)
+          print("TOTAL tests=%d passed=%d failures=%d errors=%d skipped=%d" % (total, total - fail - err - skip, fail, err, skip))
+          if unexplained:
+              raise SystemExit("%d skipped test(s) without an upstream @Ignore" % unexplained)
+          EOF
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: commons-lang3-3.1
+          path: |
+            target/commons-lang3-3.1.jar
+            target/commons-lang3-3.1-tests.jar
+          if-no-files-found: error
